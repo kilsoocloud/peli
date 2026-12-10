@@ -459,6 +459,7 @@ class Game:
         self.wave_timer = 0.0
         self.shake = 0.0
         self.best_wave = 0
+        self.hint_t = 0.0
 
     # ---- helpers
     def burst(self, pos, color, n):
@@ -484,6 +485,7 @@ class Game:
         self.score = 0
         self.wave_timer = 1.2
         self.shake = 0
+        self.hint_t = 0.0
         self.state = "play"
 
     def spawn_wave(self):
@@ -558,6 +560,7 @@ class Game:
     def update_world(self, dt, keys, mouse_pos, buttons):
         p = self.player
         if self.state == "play":
+            self.hint_t += dt
             p.update(dt, keys, mouse_pos, buttons)
             for e in self.enemies:
                 e.update(dt, self)
@@ -755,8 +758,27 @@ class Game:
         # wave/score
         self.text(surf, f"Wave {self.wave}", self.f_med, (245, 235, 200), (W - 150, 14))
         self.text(surf, f"Score {self.score}", self.f_small, (215, 215, 230), (W - 150, 46))
-        self.text(surf, "WASD move   Click/Space swing   Right-click/Shift block   Esc menu",
-                  self.f_tiny, (150, 150, 170), (W // 2, H - 14), center=True, shadow=False)
+        self.draw_controls_hint(surf)
+
+    def draw_controls_hint(self, surf):
+        """Small controls tooltip that fades in, then out, shortly after the game starts."""
+        total, fade = 4.5, 0.6
+        t = self.hint_t
+        if t >= total:
+            return
+        alpha = min(1.0, t / fade, (total - t) / fade)
+        rows = [("WASD", "Move"), ("Mouse", "Aim"),
+                ("Left click / Space", "Swing sword"), ("Right click / Shift", "Raise shield")]
+        pw, ph = 330, 28 + len(rows) * 26
+        panel = pygame.Surface((pw, ph), pygame.SRCALPHA)
+        pygame.draw.rect(panel, (20, 18, 28, 215), (0, 0, pw, ph), border_radius=10)
+        pygame.draw.rect(panel, (240, 215, 150, 255), (0, 0, pw, ph), 2, border_radius=10)
+        for i, (key, action) in enumerate(rows):
+            y = 14 + i * 26
+            panel.blit(self.f_small.render(key, True, (240, 215, 150)), (16, y))
+            panel.blit(self.f_small.render(action, True, (225, 225, 235)), (190, y))
+        panel.set_alpha(int(255 * alpha))
+        surf.blit(panel, ((W - pw) // 2, H - ph - 40))
 
 
 def main():
