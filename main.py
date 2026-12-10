@@ -9,10 +9,15 @@ Controls
     Mouse               aim
     Left click / Space  sword swing
     Right click / Shift hold up your shield (blocks hits from the front)
+    Q / E               Holy Smite / Holy Mend (cost piety)
     Esc                 back to race select
 
-Run:  pip install pygame   then   python knight_arena.py
+Kill enemies for XP. Every level gives 2 attribute points to spend on
+Strength, Dexterity, Toughness, Luck or Faith.
+
+Run:  pip install pygame   then   python main.py
 """
+import asyncio
 import math
 import random
 import sys
@@ -55,6 +60,65 @@ BAR_LABELS = ["SPEED", "HEALTH", "DAMAGE", "ATK SPEED"]
 
 SWING_DUR = 0.20
 BLOCK_ARC = 1.2  # radians either side of facing that the shield covers
+
+# --------------------------------------------------------------------------
+# Levels and attributes
+# --------------------------------------------------------------------------
+POINTS_PER_LEVEL = 2
+ATTRS = ["str", "dex", "tgh", "lck", "fth"]
+ATTR_NAMES = {"str": "STRENGTH", "dex": "DEXTERITY", "tgh": "TOUGHNESS", "lck": "LUCK", "fth": "FAITH"}
+ATTR_SHORT = {"str": "STR", "dex": "DEX", "tgh": "TGH", "lck": "LCK", "fth": "FTH"}
+ATTR_COLORS = {
+    "str": (225, 105, 90), "dex": (115, 205, 125), "tgh": (125, 155, 225),
+    "lck": (240, 205, 85), "fth": (205, 175, 255),
+}
+ATTR_BLURBS = {
+    "str": ["Hit harder with", "your sword."],
+    "dex": ["Swing your sword", "faster."],
+    "tgh": ["More health and", "easier blocking."],
+    "lck": ["Chance for 5x XP", "and better loot."],
+    "fth": ["Stronger holy", "Smite and Mend."],
+}
+SMITE_COST = 30
+MEND_COST = 35
+
+
+def calc_stats(race, a):
+    """Every stat that depends on the race and the attribute points."""
+    d = RACES[race]
+    return {
+        "hp": round(d["hp"] * (1 + 0.10 * a["tgh"])),
+        "dmg": d["dmg"] * (1 + 0.10 * a["str"]),
+        "swing_cd": d["swing_cd"] * 0.93 ** a["dex"],
+        "stamina": 100 + 6 * a["tgh"],
+        "block_mult": 0.92 ** a["tgh"],      # multiplies the stamina cost of blocking
+        "mana": 50 + 10 * a["fth"],
+        "mana_regen": 5 + 0.8 * a["fth"],
+        "smite": 16 + 7 * a["fth"],
+        "mend": 18 + 7 * a["fth"],
+        "xp_luck": min(0.5, 0.03 + 0.025 * a["lck"]),   # chance of 5x xp
+        "loot": min(0.5, 0.12 + 0.02 * a["lck"]),       # chance a kill drops loot
+        "great": min(0.6, 0.10 + 0.04 * a["lck"]),      # chance the loot is the better kind
+    }
+
+
+def attr_preview(race, a, key):
+    """Short lines describing what one more point in `key` does."""
+    b = dict(a)
+    b[key] += 1
+    c, n = calc_stats(race, a), calc_stats(race, b)
+    if key == "str":
+        return [f"Damage {c['dmg']:.0f} > {n['dmg']:.0f}"]
+    if key == "dex":
+        return [f"Swing {c['swing_cd']:.2f}s > {n['swing_cd']:.2f}s"]
+    if key == "tgh":
+        return [f"Health {c['hp']} > {n['hp']}",
+                f"Block cost -{(1 - n['block_mult'] / c['block_mult']) * 100:.0f}%"]
+    if key == "lck":
+        return [f"5x XP {c['xp_luck'] * 100:.1f}% > {n['xp_luck'] * 100:.1f}%",
+                f"Loot {c['loot'] * 100:.0f}% > {n['loot'] * 100:.0f}%"]
+    return [f"Smite {c['smite']} > {n['smite']}", f"Mend {c['mend']} > {n['mend']}",
+            f"Piety {c['mana']} > {n['mana']}"]
 
 
 def adiff(a, b):
@@ -203,6 +267,76 @@ class Projectile:
                                                     self.pos + d * 5 - V(-d.y, d.x) * 3])
 
 
+class Ring:
+    """Expanding ring used for the holy spell effects."""
+
+    def __init__(self, pos, color, max_r, dur=0.45):
+        self.pos = V(pos)
+        self.color = color
+        self.max_r = max_r
+        self.dur = dur
+        self.t = 0.0
+
+    def update(self, dt):
+        self.t += dt
+
+    def draw(self, surf):
+        x = min(1.0, self.t / self.dur)
+        r = self.max_r * (1 - (1 - x) ** 3)
+        pygame.draw.circle(surf, self.color, self.pos, max(2, r), max(1, int(7 * (1 - x))))
+        pygame.draw.circle(surf, (255, 250, 225), self.pos, max(2, r * 0.7), 1)
+
+
+class Drop:
+    """Loot dropped by monsters: health or piety (mana) orbs. 'great' ones are bigger."""
+
+    def __init__(self, pos, kind, great):
+        self.pos = V(pos)
+        self.kind = kind
+        self.great = great
+        self.life = 14.0
+        self.t = random.uniform(0, 6)
+
+    def update(self, dt, game):
+        self.life -= dt
+        self.t += dt
+        p = game.player
+        to_p = p.pos - self.pos
+        dist = to_p.length()
+        if 0 < dist < 90:
+            self.pos += to_p / dist * 200 * dt
+        if dist < p.r + 16:
+            self.life = 0
+            if self.kind == "health":
+                amt = p.max_hp * (0.25 if self.great else 0.10)
+                p.hp = min(p.max_hp, p.hp + amt)
+                col = (110, 230, 130)
+            else:
+                amt = p.max_mana * (0.60 if self.great else 0.25)
+                p.mana = min(p.max_mana, p.mana + amt)
+                col = (120, 170, 255)
+            game.add_text(f"+{int(amt)}", self.pos - V(0, 20), col)
+            game.burst(self.pos, col, 8)
+
+    def draw(self, surf):
+        if self.life < 3 and int(self.life * 6) % 2 == 0:
+            return
+        bob = math.sin(self.t * 4) * 3
+        c = V(self.pos.x, self.pos.y + bob)
+        r = 11 if self.great else 8
+        col = (90, 210, 110) if self.kind == "health" else (90, 150, 240)
+        pygame.draw.ellipse(surf, (22, 24, 30), (c.x - r, self.pos.y + r * 0.8, r * 2, r * 0.7))
+        pygame.draw.circle(surf, col, c, r)
+        pygame.draw.circle(surf, (235, 240, 250), c, r, 2)
+        if self.kind == "health":
+            pygame.draw.line(surf, (255, 255, 255), c - V(r * 0.5, 0), c + V(r * 0.5, 0), 3)
+            pygame.draw.line(surf, (255, 255, 255), c - V(0, r * 0.5), c + V(0, r * 0.5), 3)
+        else:
+            pygame.draw.circle(surf, (255, 255, 255), c, max(2, r // 3))
+        if self.great:
+            pygame.draw.circle(surf, (245, 205, 80), c, r + 4, 2)
+
+
 # --------------------------------------------------------------------------
 # Enemies
 # --------------------------------------------------------------------------
@@ -225,6 +359,7 @@ class Enemy:
             self.speed = min(125, 80 + wave * 3)
             self.score = 15
         self.hp = self.max_hp
+        self.xp = self.score + wave
 
     def hurt(self, dmg, direction):
         self.hp -= dmg
@@ -309,14 +444,15 @@ class Player:
         self.race = race
         self.pos = V(W / 2, H / 2)
         self.r = d["r"]
-        self.max_hp = d["hp"]
-        self.hp = self.max_hp
         self.speed = d["speed"]
-        self.dmg = d["dmg"]
-        self.swing_cd = d["swing_cd"]
         self.reach = d["reach"]
-        self.max_stamina = 100.0
-        self.stamina = self.max_stamina
+        # progression
+        self.level = 1
+        self.xp = 0
+        self.points = 0
+        self.attrs = {k: 0 for k in ATTRS}
+        self.cast_cd = 0.0
+        self.apply_stats(first=True)
         self.ang = 0.0
         self.knock = V()
         self.swing_t = -1.0
@@ -327,6 +463,78 @@ class Player:
         self.regen_delay = 0.0
         self.invuln = 0.0
         self.flash = 0.0
+
+    def apply_stats(self, first=False):
+        """Recalculate stats from race + attributes. New maximums are granted as current values too."""
+        s = calc_stats(self.race, self.attrs)
+        if first:
+            self.hp, self.stamina, self.mana = s["hp"], float(s["stamina"]), float(s["mana"])
+        else:
+            self.hp += max(0, s["hp"] - self.max_hp)
+            self.stamina += max(0, s["stamina"] - self.max_stamina)
+            self.mana += max(0, s["mana"] - self.max_mana)
+        self.max_hp = s["hp"]
+        self.max_stamina = float(s["stamina"])
+        self.max_mana = float(s["mana"])
+        self.dmg = s["dmg"]
+        self.swing_cd = s["swing_cd"]
+        self.block_mult = s["block_mult"]
+        self.mana_regen = s["mana_regen"]
+        self.smite_dmg = s["smite"]
+        self.mend_amt = s["mend"]
+        self.xp_luck = s["xp_luck"]
+        self.loot_chance = s["loot"]
+        self.great_chance = s["great"]
+
+    @property
+    def xp_next(self):
+        return int(40 * 1.3 ** (self.level - 1))
+
+    def gain_xp(self, amount):
+        self.xp += amount
+        while self.xp >= self.xp_next:
+            self.xp -= self.xp_next
+            self.level += 1
+            self.points += POINTS_PER_LEVEL
+            self.game.add_text("LEVEL UP!", self.pos - V(0, 46), (255, 225, 120))
+
+    def cast_smite(self):
+        if self.cast_cd > 0:
+            return
+        if self.mana < SMITE_COST:
+            self.game.add_text("NOT ENOUGH PIETY", self.pos - V(0, 40), (150, 170, 255))
+            return
+        self.mana -= SMITE_COST
+        self.cast_cd = 0.5
+        radius = 135 + 5 * self.attrs["fth"]
+        for e in self.game.enemies:
+            to_e = e.pos - self.pos
+            if to_e.length() <= radius + e.r:
+                e.hurt(self.smite_dmg, to_e)
+                self.game.burst(e.pos, (255, 235, 150), 8)
+        for pr in self.game.projectiles:
+            if (pr.pos - self.pos).length() <= radius:
+                pr.life = 0
+        self.game.rings.append(Ring(self.pos, (255, 220, 110), radius))
+        self.game.burst(self.pos, (255, 235, 150), 24)
+        self.game.shake = max(self.game.shake, 5)
+
+    def cast_mend(self):
+        if self.cast_cd > 0:
+            return
+        if self.hp >= self.max_hp:
+            self.game.add_text("ALREADY AT FULL HEALTH", self.pos - V(0, 40), (150, 230, 160))
+            return
+        if self.mana < MEND_COST:
+            self.game.add_text("NOT ENOUGH PIETY", self.pos - V(0, 40), (150, 170, 255))
+            return
+        self.mana -= MEND_COST
+        self.cast_cd = 0.5
+        healed = min(self.mend_amt, self.max_hp - self.hp)
+        self.hp += healed
+        self.game.rings.append(Ring(self.pos, (150, 240, 170), 55, dur=0.5))
+        self.game.burst(self.pos, (170, 245, 190), 16)
+        self.game.add_text(f"+{int(healed)}", self.pos - V(0, 34), (130, 240, 150))
 
     def try_attack(self):
         if self.cd <= 0 and not self.blocking and self.swing_t < 0 and self.guard_break <= 0:
@@ -342,7 +550,7 @@ class Player:
         to_src = source - self.pos
         src_ang = math.atan2(to_src.y, to_src.x) if to_src.length_squared() else self.ang
         if self.blocking and adiff(self.ang, src_ang) <= BLOCK_ARC:
-            self.stamina -= dmg * 2.0
+            self.stamina -= dmg * 2.0 * self.block_mult
             self.game.burst(self.pos + V(math.cos(self.ang), math.sin(self.ang)) * (self.r + 14),
                             (255, 230, 120), 10)
             self.game.shake = max(self.game.shake, 3)
@@ -350,7 +558,7 @@ class Player:
             if self.stamina <= 0:
                 self.stamina = 0
                 self.blocking = False
-                self.guard_break = 1.1
+                self.guard_break = 1.1 * self.block_mult
                 self.game.add_text("GUARD BROKEN", self.pos - V(0, 40), (255, 120, 90))
             return "blocked"
         self.hp -= dmg
@@ -389,6 +597,8 @@ class Player:
         self.invuln -= dt
         self.flash -= dt
         self.guard_break -= dt
+        self.cast_cd -= dt
+        self.mana = min(self.max_mana, self.mana + self.mana_regen * dt)
 
         # blocking / stamina
         want_block = (buttons[2] or keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
@@ -441,10 +651,10 @@ class Game:
         self.screen = pygame.display.set_mode((W, H))
         self.world = pygame.Surface((W, H))
         self.clock = pygame.time.Clock()
-        self.f_big = pygame.font.SysFont(None, 84)
-        self.f_med = pygame.font.SysFont(None, 40)
-        self.f_small = pygame.font.SysFont(None, 26)
-        self.f_tiny = pygame.font.SysFont(None, 22)
+        self.f_big = pygame.font.Font(None, 84)
+        self.f_med = pygame.font.Font(None, 40)
+        self.f_small = pygame.font.Font(None, 26)
+        self.f_tiny = pygame.font.Font(None, 22)
         self.state = "select"
         self.sel = 1
         self.t = 0.0
@@ -460,6 +670,11 @@ class Game:
         self.shake = 0.0
         self.best_wave = 0
         self.hint_t = 0.0
+        self.rings = []
+        self.drops = []
+        self.lv_t = 0.0
+        self.lv_sel = 0
+        self.f_micro = pygame.font.Font(None, 20)
 
     # ---- helpers
     def burst(self, pos, color, n):
@@ -486,6 +701,8 @@ class Game:
         self.wave_timer = 1.2
         self.shake = 0
         self.hint_t = 0.0
+        self.rings = []
+        self.drops = []
         self.state = "play"
 
     def spawn_wave(self):
@@ -513,6 +730,8 @@ class Game:
     # ---- update
     def update(self, dt, events, keys, mouse_pos, buttons):
         self.t += dt
+        if self.state == "levelup":
+            self.lv_t += dt
         for e in events:
             if e.type == pygame.QUIT:
                 pygame.quit()
@@ -524,8 +743,14 @@ class Game:
                     self.player.try_attack()
                 elif e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE:
                     self.player.try_attack()
+                elif e.type == pygame.KEYDOWN and e.key == pygame.K_q:
+                    self.player.cast_smite()
+                elif e.type == pygame.KEYDOWN and e.key == pygame.K_e:
+                    self.player.cast_mend()
                 elif e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
                     self.state = "select"
+            elif self.state == "levelup":
+                self.levelup_event(e)
             elif self.state == "dead":
                 if e.type == pygame.KEYDOWN:
                     if e.key in (pygame.K_RETURN, pygame.K_SPACE):
@@ -536,6 +761,61 @@ class Game:
         if self.state in ("play", "dead"):
             self.update_world(dt, keys, mouse_pos, buttons)
 
+    def lv_card_rect(self, i):
+        w, gap = 176, 12
+        x0 = (W - (5 * w + 4 * gap)) // 2
+        return pygame.Rect(x0 + i * (w + gap), 185, w, 310)
+
+    def levelup_event(self, e):
+        if self.lv_t < 0.5:  # ignore input briefly so a fight-time click can't pick by accident
+            return
+        if e.type == pygame.KEYDOWN:
+            keys = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5]
+            if e.key in keys:
+                self.choose_attr(keys.index(e.key))
+            elif e.key in (pygame.K_LEFT, pygame.K_a):
+                self.lv_sel = (self.lv_sel - 1) % 5
+            elif e.key in (pygame.K_RIGHT, pygame.K_d):
+                self.lv_sel = (self.lv_sel + 1) % 5
+            elif e.key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.choose_attr(self.lv_sel)
+        elif e.type == pygame.MOUSEMOTION:
+            for i in range(5):
+                if self.lv_card_rect(i).collidepoint(e.pos):
+                    self.lv_sel = i
+        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            for i in range(5):
+                if self.lv_card_rect(i).collidepoint(e.pos):
+                    self.choose_attr(i)
+
+    def choose_attr(self, i):
+        p = self.player
+        key = ATTRS[i]
+        if p.points <= 0:
+            return
+        p.attrs[key] += 1
+        p.points -= 1
+        p.apply_stats()
+        self.lv_sel = i
+        self.burst(p.pos, ATTR_COLORS[key], 14)
+        self.add_text(f"+1 {ATTR_NAMES[key]}", p.pos - V(0, 30), ATTR_COLORS[key])
+        if p.points <= 0:
+            self.state = "play"
+
+    def on_kill(self, e):
+        p = self.player
+        self.score += e.score
+        xp = e.xp
+        if random.random() < p.xp_luck:
+            xp *= 5
+            self.add_text("LUCKY!  x5 XP", e.pos - V(0, 26), (255, 215, 90))
+            self.burst(e.pos, (255, 215, 90), 14)
+        p.gain_xp(xp)
+        if random.random() < p.loot_chance:
+            great = random.random() < p.great_chance
+            kind = random.choice(["health", "health", "mana"])
+            self.drops.append(Drop(e.pos, kind, great))
+
     def select_event(self, e):
         if e.type == pygame.KEYDOWN:
             if e.key in (pygame.K_LEFT, pygame.K_a):
@@ -544,7 +824,7 @@ class Game:
                 self.sel = (self.sel + 1) % 3
             elif e.key in (pygame.K_RETURN, pygame.K_SPACE):
                 self.start(RACE_ORDER[self.sel])
-            elif e.key == pygame.K_ESCAPE:
+            elif e.key == pygame.K_ESCAPE and sys.platform != "emscripten":
                 pygame.quit()
                 sys.exit()
         elif e.type == pygame.MOUSEMOTION:
@@ -566,6 +846,8 @@ class Game:
                 e.update(dt, self)
             for pr in self.projectiles:
                 pr.update(dt, self)
+            for dr in self.drops:
+                dr.update(dt, self)
         # separation
         for i, a in enumerate(self.enemies):
             for b in self.enemies[i + 1:]:
@@ -588,12 +870,16 @@ class Game:
         alive = []
         for e in self.enemies:
             if e.hp <= 0:
-                self.score += e.score
+                self.on_kill(e)
                 self.burst(e.pos, (150, 220, 110) if e.kind == "grunt" else (190, 130, 220), 16)
             else:
                 alive.append(e)
         self.enemies = alive
         self.projectiles = [pr for pr in self.projectiles if pr.life > 0]
+        self.drops = [dr for dr in self.drops if dr.life > 0]
+        for rg in self.rings:
+            rg.update(dt)
+        self.rings = [rg for rg in self.rings if rg.t < rg.dur]
 
         # waves
         if self.state == "play" and not self.enemies:
@@ -614,6 +900,13 @@ class Game:
             t[1].y -= 20 * dt
         self.texts = [t for t in self.texts if t[3] > 0]
         self.shake = max(0.0, self.shake - 30 * dt)
+
+        # spend points: pause the fight and show the level-up screen
+        if self.state == "play" and p.points > 0:
+            self.state = "levelup"
+            self.lv_t = 0.0
+            self.lv_sel = 0
+            self.burst(p.pos, (255, 225, 120), 30)
 
     # ---- drawing
     def draw_floor(self, surf):
@@ -696,6 +989,8 @@ class Game:
         self.draw_floor(w)
         p = self.player
 
+        for dr in self.drops:
+            dr.draw(w)
         for sp in self.sparks:
             sp.draw(w)
         # draw in y order
@@ -709,6 +1004,8 @@ class Game:
                 obj.draw(w)
         for pr in self.projectiles:
             pr.draw(w)
+        for rg in self.rings:
+            rg.draw(w)
 
         # shield arc hint while blocking
         if p.blocking:
@@ -731,14 +1028,50 @@ class Game:
             veil.fill((10, 8, 14, 170))
             w.blit(veil, (0, 0))
             self.text(w, "YOU HAVE FALLEN", self.f_big, (230, 90, 80), (W // 2, H // 2 - 70), center=True)
-            self.text(w, f"Reached wave {self.wave}   -   Score {self.score}", self.f_med, (235, 235, 245),
+            self.text(w, f"Wave {self.wave}   -   Level {self.player.level}   -   Score {self.score}", self.f_med, (235, 235, 245),
                       (W // 2, H // 2), center=True)
             self.text(w, "Enter: try again    Esc: change race", self.f_small, (190, 190, 205),
                       (W // 2, H // 2 + 50), center=True)
 
-        off = V(random.uniform(-1, 1), random.uniform(-1, 1)) * self.shake
+        if self.state == "levelup":
+            self.draw_levelup(w)
+
+        off = V(random.uniform(-1, 1), random.uniform(-1, 1)) * (0 if self.state == "levelup" else self.shake)
         self.screen.fill((0, 0, 0))
         self.screen.blit(w, (int(off.x), int(off.y)))
+
+    def draw_levelup(self, surf):
+        p = self.player
+        veil = pygame.Surface((W, H), pygame.SRCALPHA)
+        veil.fill((10, 8, 16, 200))
+        surf.blit(veil, (0, 0))
+        self.text(surf, "LEVEL UP!", self.f_big, (255, 225, 120), (W // 2, 70), center=True)
+        plural = "" if p.points == 1 else "s"
+        self.text(surf, f"Level {p.level}   -   {p.points} attribute point{plural} to spend",
+                  self.f_med, (235, 235, 245), (W // 2, 128), center=True)
+        for i, key in enumerate(ATTRS):
+            rect = self.lv_card_rect(i)
+            sel = i == self.lv_sel
+            col = ATTR_COLORS[key]
+            pygame.draw.rect(surf, (52, 48, 68) if sel else (38, 36, 50), rect, border_radius=12)
+            pygame.draw.rect(surf, col if sel else (84, 80, 100), rect, 4 if sel else 2, border_radius=12)
+            # key hint
+            pygame.draw.circle(surf, col, (rect.centerx, rect.top + 30), 16)
+            self.text(surf, str(i + 1), self.f_med, (20, 18, 28), (rect.centerx, rect.top + 31), center=True,
+                      shadow=False)
+            self.text(surf, ATTR_NAMES[key], self.f_small, col, (rect.centerx, rect.top + 68), center=True)
+            cur = p.attrs[key]
+            self.text(surf, f"{cur}  >  {cur + 1}", self.f_med, (245, 240, 230),
+                      (rect.centerx, rect.top + 106), center=True)
+            for j, line in enumerate(ATTR_BLURBS[key]):
+                self.text(surf, line, self.f_tiny, (180, 180, 200), (rect.centerx, rect.top + 145 + j * 20),
+                          center=True, shadow=False)
+            pygame.draw.line(surf, (84, 80, 100), (rect.left + 18, rect.top + 198), (rect.right - 18, rect.top + 198))
+            for j, line in enumerate(attr_preview(p.race, p.attrs, key)):
+                self.text(surf, line, self.f_micro, (240, 225, 160), (rect.centerx, rect.top + 218 + j * 22),
+                          center=True, shadow=False)
+        self.text(surf, "Press 1-5 or click to choose   -   Left/Right + Enter also works",
+                  self.f_small, (170, 170, 190), (W // 2, H - 60), center=True, shadow=False)
 
     def draw_hud(self, surf):
         p = self.player
@@ -755,6 +1088,32 @@ class Game:
         pygame.draw.rect(surf, scol, (20, 40, 240 * p.stamina / p.max_stamina, 10), border_radius=4)
         pygame.draw.rect(surf, (230, 230, 240), (20, 40, 240, 10), 1, border_radius=4)
         self.text(surf, "SHIELD", self.f_tiny, (210, 205, 180), (268, 38), shadow=True)
+        # piety (mana)
+        pygame.draw.rect(surf, (18, 24, 40), (20, 55, 240, 10), border_radius=4)
+        pygame.draw.rect(surf, (90, 150, 240), (20, 55, 240 * p.mana / p.max_mana, 10), border_radius=4)
+        pygame.draw.rect(surf, (230, 230, 240), (20, 55, 240, 10), 1, border_radius=4)
+        self.text(surf, "PIETY", self.f_tiny, (170, 195, 245), (268, 52), shadow=True)
+        # experience
+        pygame.draw.rect(surf, (30, 24, 44), (20, 70, 240, 7), border_radius=3)
+        pygame.draw.rect(surf, (175, 140, 245), (20, 70, 240 * p.xp / p.xp_next, 7), border_radius=3)
+        pygame.draw.rect(surf, (230, 230, 240), (20, 70, 240, 7), 1, border_radius=3)
+        self.text(surf, f"LV {p.level}", self.f_tiny, (205, 185, 250), (268, 67), shadow=True)
+        # attributes
+        x = 20
+        for key in ATTRS:
+            label = f"{ATTR_SHORT[key]} {p.attrs[key]}"
+            self.text(surf, label, self.f_tiny, ATTR_COLORS[key], (x, 84), shadow=True)
+            x += 52
+        # spell buttons
+        for i, (k, name, cost) in enumerate((("Q", "Smite", SMITE_COST), ("E", "Mend", MEND_COST))):
+            ready = p.mana >= cost and p.cast_cd <= 0
+            bx = 20 + i * 128
+            pygame.draw.rect(surf, (36, 34, 50) if ready else (28, 26, 36), (bx, H - 56, 118, 32), border_radius=8)
+            pygame.draw.rect(surf, (240, 215, 150) if ready else (80, 76, 98), (bx, H - 56, 118, 32), 2,
+                             border_radius=8)
+            tcol = (245, 240, 225) if ready else (120, 118, 135)
+            self.text(surf, f"{k}  {name}  {cost}", self.f_tiny, tcol, (bx + 59, H - 40), center=True,
+                      shadow=False)
         # wave/score
         self.text(surf, f"Wave {self.wave}", self.f_med, (245, 235, 200), (W - 150, 14))
         self.text(surf, f"Score {self.score}", self.f_small, (215, 215, 230), (W - 150, 46))
@@ -768,27 +1127,29 @@ class Game:
             return
         alpha = min(1.0, t / fade, (total - t) / fade)
         rows = [("WASD", "Move"), ("Mouse", "Aim"),
-                ("Left click / Space", "Swing sword"), ("Right click / Shift", "Raise shield")]
-        pw, ph = 330, 28 + len(rows) * 26
+                ("Left click / Space", "Swing sword"), ("Right click / Shift", "Raise shield"),
+                ("Q / E", "Holy Smite / Mend")]
+        pw, ph = 390, 28 + len(rows) * 26
         panel = pygame.Surface((pw, ph), pygame.SRCALPHA)
         pygame.draw.rect(panel, (20, 18, 28, 215), (0, 0, pw, ph), border_radius=10)
         pygame.draw.rect(panel, (240, 215, 150, 255), (0, 0, pw, ph), 2, border_radius=10)
         for i, (key, action) in enumerate(rows):
             y = 14 + i * 26
             panel.blit(self.f_small.render(key, True, (240, 215, 150)), (16, y))
-            panel.blit(self.f_small.render(action, True, (225, 225, 235)), (190, y))
+            panel.blit(self.f_small.render(action, True, (225, 225, 235)), (205, y))
         panel.set_alpha(int(255 * alpha))
         surf.blit(panel, ((W - pw) // 2, H - ph - 40))
 
 
-def main():
+async def main():
+    # async loop so the same file runs on the desktop and in the browser (pygbag)
     game = Game()
     while True:
         dt = min(game.clock.tick(FPS) / 1000.0, 0.05)
         events = pygame.event.get()
         game.update(dt, events, pygame.key.get_pressed(), pygame.mouse.get_pos(), pygame.mouse.get_pressed())
         game.draw(pygame.mouse.get_pos())
+        await asyncio.sleep(0)  # hand control back to the browser every frame
 
 
-if __name__ == "__main__":
-    main()
+asyncio.run(main())
